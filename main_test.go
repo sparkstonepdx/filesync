@@ -684,6 +684,89 @@ func TestPlanAdviseReadOnlyWithoutRepo(t *testing.T) {
 	}
 }
 
+// push -c on an already-tracked file re-slots it to the new context, leaving
+// the old slot in place for other projects.
+func TestPushReslotsTrackedFile(t *testing.T) {
+	setupRepo(t)
+	repo := os.Getenv("FILESYNC_REPO")
+	dir := t.TempDir()
+	f := filepath.Join(dir, "Makefile")
+	write(t, f, "all:\n\techo hi\n")
+
+	if err := cmdPush([]string{f}); err != nil { // -> Makefile
+		t.Fatal(err)
+	}
+	if err := cmdPush([]string{"-c", "deno", f}); err != nil { // re-slot -> deno/Makefile
+		t.Fatalf("re-slot push: %v", err)
+	}
+	h, _ := parseHeader(read(t, f), commentSpec{Prefix: "#"})
+	if h.canonical() != "deno/Makefile" {
+		t.Fatalf("file not re-slotted: %q", h.canonical())
+	}
+	// New slot exists; old root slot is left untouched for other projects.
+	if !existsInHead(repo, "deno/Makefile") {
+		t.Fatal("new slot missing in canonical")
+	}
+	if !existsInHead(repo, "Makefile") {
+		t.Fatal("old slot should remain for other projects")
+	}
+}
+
+// unsync refuses by default (it affects every project), and on --yes removes the
+// slot from canonical and untracks the local copy while keeping its content.
+func TestUnsync(t *testing.T) {
+	setupRepo(t)
+	repo := os.Getenv("FILESYNC_REPO")
+	dir := t.TempDir()
+	f := filepath.Join(dir, "drop.ts")
+	write(t, f, "export const A = 1\n")
+	if err := cmdPush([]string{f}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default: declines (no stdin -> EOF -> no), slot stays.
+	if err := cmdUnsync([]string{f}); err == nil {
+		t.Fatal("unsync should refuse by default")
+	}
+	if !existsInHead(repo, "drop.ts") {
+		t.Fatal("declined unsync still removed the slot")
+	}
+
+	// --yes: removes slot, strips local header, keeps content + file.
+	if err := cmdUnsync([]string{f, "--yes"}); err != nil {
+		t.Fatalf("unsync --yes: %v", err)
+	}
+	if existsInHead(repo, "drop.ts") {
+		t.Fatal("slot still present after unsync")
+	}
+	got := read(t, f)
+	if _, ok := parseHeader(got, commentSpec{Prefix: "//"}); ok {
+		t.Fatal("local file should be untracked after unsync")
+	}
+	if !strings.Contains(string(got), "export const A = 1") {
+		t.Fatal("unsync should keep local content")
+	}
+}
+
+func TestLsListsCanonical(t *testing.T) {
+	setupRepo(t)
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.ts")
+	b := filepath.Join(dir, "b.ts")
+	write(t, a, "a\n")
+	write(t, b, "b\n")
+	if err := cmdPush([]string{a}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdPush([]string{"-c", "sub", b}); err != nil {
+		t.Fatal(err)
+	}
+	// Just assert it runs without error (output goes to stdout).
+	if err := cmdLs(nil); err != nil {
+		t.Fatalf("ls: %v", err)
+	}
+}
+
 func TestContextHeaderRoundTrip(t *testing.T) {
 	spec := commentSpec{Prefix: "#"}
 	h := header{context: "deno", path: "Makefile", sha: "abc1234"}

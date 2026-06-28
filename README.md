@@ -55,6 +55,8 @@ The header records the canonical path and the commit you forked from — that's 
 | `push [-c ctx] <file> [slot]` | Send the local copy up (creates the slot if new). |
 | `pull [-c ctx] <file> [dest]` | The read path — **fetch** if no local file, **merge** if tracked, or **offer to adopt** if an untracked copy. |
 | `adopt [-c ctx] <file> [slot] [--base <sha>]` | Explicitly stamp a header onto a pre-existing drifted copy. |
+| `unsync [-c ctx] <file>` | Stop syncing a file: remove its slot from canonical (affects **every** project tracking it, so it confirms first) and untrack the local copy. **The local file on disk is kept.** |
+| `ls` | Show the canonical repo's files as a tree (uses `tree` if installed). |
 | `plan <slot> <copies...>` | Advise which copy to seed from (read-only); add `--run` to walk through convergence one copy at a time (or `--yes` to auto-drive). |
 | `config [--init]` | Show the config path, or scaffold a default `config.toml`. |
 
@@ -144,6 +146,8 @@ filesync push -c solid Makefile     # -> solid/Makefile, a separate slot
 ```
 
 The context is stored in the header (`// @sync context=deno Makefile sha=...`) and is part of the file's identity; the two never sync to each other.
+
+To **move** a tracked file to a different context, push it with a new `-c` (or slot path): `filesync push -c solid Makefile` re-slots that copy to `solid/Makefile`. The old slot is left in place, since other projects may still track it — use `unsync` to remove it if nothing else does.
 
 ## Guards
 

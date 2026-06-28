@@ -1055,6 +1055,24 @@ func cmdPush(args []string) error {
 		if len(pos) >= 2 {
 			h.path = pos[1]
 		}
+	} else if flags.context != "" || len(pos) >= 2 {
+		// Explicit -c / slot on a tracked file re-slots this copy to a new
+		// canonical address. Treat it as a fresh push to that slot (so the
+		// occupied-slot guard applies); the old slot is left in place because
+		// other projects may still track it.
+		reslot := false
+		if flags.context != "" && flags.context != h.context {
+			h.context = flags.context
+			reslot = true
+		}
+		if len(pos) >= 2 && pos[1] != h.path {
+			h.path = pos[1]
+			reslot = true
+		}
+		if reslot {
+			fmt.Printf("re-slotting %s -> %s (old slot left for other projects)\n", local, h.canonical())
+			tracked = false
+		}
 	}
 	mineRaw := stripHeader(content, spec)
 	mineMasked, fullRegions, localVals := transformForCanonical(mineRaw)
@@ -1282,6 +1300,101 @@ func choosePlan(mtimes []time.Time, dists []int) planResult {
 		reason = "the oldest copy is a heavy outlier — recommending the most-central instead"
 	}
 	return planResult{central, reason, true, false}
+}
+
+// unsync stops a file from syncing: it removes the slot from canonical and
+// untracks the local copy. The slot is shared, so this affects every project
+// tracking it and confirms first (default no). The local file on disk is NOT
+// deleted — only its @sync header is stripped.
+func cmdUnsync(args []string) error {
+	pos, flags := parseArgs(args)
+	if len(pos) < 1 {
+		return fmt.Errorf("usage: filesync unsync [-c context] <file-or-slot>")
+	}
+	arg := pos[0]
+	h := header{context: flags.context, path: arg}
+	local := ""
+	if content, err := os.ReadFile(arg); err == nil {
+		local = arg
+		if hh, ok := parseHeader(content, cfg.specFor(arg)); ok {
+			h = hh
+		} else {
+			h.path = filepath.Base(arg)
+		}
+	}
+	canon := h.canonical()
+	startDir := "."
+	if local != "" {
+		startDir = filepath.Dir(local)
+	}
+	ref, err := resolveRepo(startDir)
+	if err != nil {
+		return err
+	}
+	repo := ref.path
+	if err := syncFromRemote(repo); err != nil {
+		return err
+	}
+	if !existsInHead(repo, canon) {
+		return fmt.Errorf("%s is not in canonical", canon)
+	}
+	if !confirm(fmt.Sprintf("remove %s from %s? this unsyncs it for EVERY project tracking it (your local file is kept)", canon, quoteRemote(ref.remote)), flags.yes) {
+		return fmt.Errorf("unsync cancelled")
+	}
+	if _, err := git(repo, "rm", "-q", "--", canon); err != nil {
+		return err
+	}
+	if err := commit(repo, "remove "+canon); err != nil {
+		return err
+	}
+	pushToRemote(repo)
+	// Untrack the local copy (strip the header) but keep the file on disk.
+	if local != "" {
+		if content, err := os.ReadFile(local); err == nil {
+			spec := cfg.specFor(local)
+			if _, ok := parseHeader(content, spec); ok {
+				os.WriteFile(local, stripHeader(content, spec), 0o644)
+			}
+		}
+	}
+	fmt.Printf("unsynced %s from canonical — local file kept%s\n", canon, untrackedNote(local))
+	return nil
+}
+
+func untrackedNote(local string) string {
+	if local == "" {
+		return ""
+	}
+	return " and untracked at " + local
+}
+
+// ls shows the canonical repo's files as a tree (via `tree` if present,
+// otherwise a plain git listing).
+func cmdLs(args []string) error {
+	ref, err := resolveRepo(".")
+	if err != nil {
+		return err
+	}
+	repo := ref.path
+	if err := syncFromRemote(repo); err != nil {
+		return err
+	}
+	fmt.Printf("%s\n", quoteRemote(ref.remote))
+	if _, err := exec.LookPath("tree"); err == nil {
+		cmd := exec.Command("tree", "-a", "-I", ".git", "--noreport", repo)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		return cmd.Run()
+	}
+	out, err := git(repo, "ls-files")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(out) == "" {
+		fmt.Println("(empty)")
+		return nil
+	}
+	fmt.Print(out)
+	return nil
 }
 
 // maskedBodies returns each path's shared content (header + local regions out)
@@ -1560,6 +1673,9 @@ usage:
   filesync plan <slot> <copies...>   advise which copy to seed from (read-only);
                                      add --run to walk through convergence,
                                      or --yes to auto-drive it
+  filesync unsync [-c ctx] <file>    stop syncing a file: remove its slot from canonical
+                                     (affects every project) and untrack it — local file kept
+  filesync ls                        show the canonical repo's files as a tree
   filesync config [--init]           show the config path, or scaffold a default config.toml
 
 comment style per file extension is configurable (TOML); built-in defaults cover
@@ -1643,6 +1759,10 @@ func main() {
 		err = cmdPull(os.Args[2:])
 	case "adopt":
 		err = cmdAdopt(os.Args[2:])
+	case "unsync":
+		err = cmdUnsync(os.Args[2:])
+	case "ls", "tree":
+		err = cmdLs(os.Args[2:])
 	case "plan":
 		err = cmdPlan(os.Args[2:])
 	case "pull":
